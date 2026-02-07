@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# boss - BossOS package helper (install/resume/promote/fire/rollback/clean/status)
+set -euo pipefail
+IFS=$'\n\t'
+
+# CONFIG
+STATE_DIR="/var/lib/boss"
+STATE_FILE="$STATE_DIR/install.state"
+LOG_DIR="/var/log/boss"
+TMPDIR="${TMPDIR:-/tmp}"
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+
+# HELPERS
+log(){ printf '[boss] %s\n' "$*"; }
+err(){ printf '[boss][ERR] %s\n' "$*" >&2; }
+die(){ err "$*"; exit 1; }
+safe_nproc(){ command -v nproc >/dev/null 2>&1 && nproc || echo 1; }
+
+# STATE
+write_state(){
+  local atom="$1" slow="$2" verbose="$3" pid="$4" logf="$5"
+  mkdir -p "$(dirname "$STATE_FILE")"
+  cat >"$STATE_FILE" <<EOF
+ATOM=$atom
+SLOW=$slow
+VERBOSE=$verbose
+PID=$pid
+LOG=$logf
+EOF
+}
+read_state(){
+  [[ -f "$STATE_FILE" ]] || return 1
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+  return 0
+}
+clear_state(){ rm -f "$STATE_FILE" 2>/dev/null || true; }
+
+# SEARCH
+search_portage(){
+  local q="$1"
+  if command -v eix >/dev/null 2>&1; then
+    eix --only-names --pure-packages "$q" 2>/dev/null | head -n1 || true
+  else
+    emerge --search "$q" 2>/dev/null | awk '/^\s*\*/{print $2; exit}' || true
+  fi
+}
+search_flatpak(){
+  local q="$1"
+  command -v flatpak >/dev/null 2>&1 || return 1
+  local id
+  id=$(flatpak search --columns=application "$q" 2>/dev/null | awk 'NR==2{print $1}' || true)
+  printf '%s' "$id"
+}
+
+# SNAPSHOT HELPERS
+create_snapshot(){
+  local type="$1" desc="$2"
+  if command -v snapper >/dev/null 2>&1; then
+    snapper --no-dbus -c root create -t "$type" -d "$desc" >/dev/null 2>&1 || log "warning: snapper create $type failed"
+    if [[ "$type" == "post" ]]; then
+      snapper --no-dbus -c root cleanup number >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+# SPINNER
+_SPINNER_PID=""
+start_spinner(){
+  local msg="${1:-working...}"
+  if [[ -n "$_SPINNER_PID" && -d /proc/$_SPINNER_PID ]]; then return; fi
+  (
+    tput civis 2>/dev/null || true
+    local w=12 pos=0 dir=1
+    while :; do
+      printf '\r[%s%s%s] %s' "$(printf '%0.s=' $(seq 1 $pos))" ">" "$(printf '%0.s-' $(seq 1 $((w-pos-1))))" "$msg" >&2
+      sleep 0.11
+      pos=$((pos + dir))
+      if (( pos >= w-1 )); then dir=-1; fi
+      if (( pos <= 0 )); then dir=1; fi
+    done
+  ) &
+  _SPINNER_PID=$!
+  disown "$_SPINNER_PID" 2>/dev/null || true
+}
+stop_spinner(){
+  if [[ -n "$_SPINNER_PID" ]]; then
+    kill "$_SPINNER_PID" 2>/dev/null || true
+    wait "$_SPINNER_PID" 2>/dev/null || true
+    _SPINNER_PID=""
+    printf '\r\033[K' >&2
+    tput cnorm 2>/dev/null || true
+  fi
+}
+
+# EMERGE CONTROL (foreground with graceful cancel)
+_EMERGE_PID=0
+_forward_sigint(){
+  if [[ $_EMERGE_PID -ne 0 ]]; then
+    log "SIGINT: forwarding to emerge (pid=$_EMERGE_PID) - waiting up to 10s"
+    kill -INT "$_EMERGE_PID" 2>/dev/null || true
+    for i in $(seq 1 10); do
+      if ! kill -0 "$_EMERGE_PID" 2>/dev/null; then
+        log "emerge terminated"
+        return
+      fi
+      sleep 1
+    done
+    log "emerge did not exit - killing"
+    kill -KILL "$_EMERGE_PID" 2>/dev/null || true
+  else
+    log "SIGINT: no child pid, exiting"
+    exit 130
+  fi
+}
+
+run_emerge_foreground(){
+  local atom="$1"; local verbose="${2:-0}"
+  trap '_forward_sigint' SIGINT
+  create_snapshot pre "boss pre-install $atom"
+  # run emerge in background but keep pid so we can forward signals
+  emerge -v "$atom" >/dev/stdout 2>&1 &   # run emerge so it's interactive in terminal
+  _EMERGE_PID=$!
+  wait "$_EMERGE_PID"
+  local rc=$?
+  _EMERGE_PID=0
+  trap - SIGINT
+  if [[ $rc -eq 0 ]]; then
+    create_snapshot post "boss post-install $atom"
+  else
+    err "emerge failed (rc=$rc)"
+  fi
+  return $rc
+}
+
+run_emerge_background_slow(){
+  local atom="$1"; local verbose="${2:-0}"
+  local cores jobs logf
+  cores=$(safe_nproc)
+  jobs=$(( (cores * 20 + 99) / 100 ))
+  (( jobs < 1 )) && jobs=1
+  logf="$LOG_DIR/boss-emerge-$(date +%s).log"
+  log "Starting slow background emerge (jobs=$jobs). Log: $logf"
+  (
+    export MAKEOPTS="-j$jobs"
+    echo "=== boss background install start: $(date) ===" >"$logf"
+    command -v snapper >/dev/null 2>&1 && snapper --no-dbus -c root create -t pre -d "boss bg-pre $atom" >>"$logf" 2>&1 || true
+    if nice -n 19 ionice -c 3 emerge -v "$atom" >>"$logf" 2>&1; then
+      echo "=== install success: $(date) ===" >>"$logf"
+      command -v snapper >/dev/null 2>&1 && snapper --no-dbus -c root create -t post -d "boss bg-post $atom" >>"$logf" 2>&1 || true
+      command -v snapper >/dev/null 2>&1 && snapper --no-dbus -c root cleanup number >>"$logf" 2>&1 || true
+      rm -f "$STATE_FILE" 2>/dev/null || true
+    else
+      echo "=== install failed: $(date) ===" >>"$logf"
+    fi
+  ) &
+  local pid=$!
+  disown "$pid"
+  write_state "$atom" 1 "$verbose" "$pid" "$logf"
+  return 0
+}
+
+# COMMANDS
+cmd_install(){
+  local prefer="" verbose=0 slow=0 name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --prefer) prefer="$2"; shift 2 ;;
+      --prefer=*) prefer="${1#*=}"; shift ;;
+      -v|--verbose) verbose=1; shift ;;
+      --slow) slow=1; shift ;;
+      --) shift; break ;;
+      -*) die "Unknown option: $1" ;;
+      *) name="$1"; shift; break ;;
+    esac
+  done
+  [[ -z "$name" ]] && die "Usage: boss install <name>"
+  log "Searching for '$name'..."
+  local tmpf tmpP pidF pidP flat port
+  tmpf=$(mktemp "$TMPDIR/boss_flat.XXXX") || die "mktemp failed"
+  tmpP=$(mktemp "$TMPDIR/boss_port.XXXX") || die "mktemp failed"
+  ( search_flatpak "$name" >"$tmpf" ) & pidF=$!
+  ( search_portage "$name" >"$tmpP" ) & pidP=$!
+  wait "$pidF" "$pidP" 2>/dev/null || true
+  flat=$(cat "$tmpf" 2>/dev/null || true)
+  port=$(cat "$tmpP" 2>/dev/null || true)
+  rm -f "$tmpf" "$tmpP"
+  echo "Candidates:"
+  [[ -n "$flat" ]] && echo "  [1] Flatpak: $flat" || echo "  [1] Flatpak: (not found)"
+  [[ -n "$port" ]] && echo "  [2] Portage: $port" || echo "  [2] Portage: (not found)"
+  [[ -z "$flat" && -z "$port" ]] && die "No candidates"
+  local choice
+  if [[ -n "$prefer" ]]; then
+    case "$prefer" in flatpak) choice=1 ;; portage) choice=2 ;; *) die "invalid --prefer" ;; esac
+  else
+    # heuristics
+    if [[ "$name" =~ ^(x11-drivers/|dev-|virtual/|sys-|app-admin/) ]]; then choice=2
+    elif [[ -n "$flat" && -z "$port" ]]; then choice=1
+    elif [[ -n "$port" && -z "$flat" ]]; then choice=2
+    else choice=2; fi
+  fi
+  if [[ -z "$prefer" && -n "$flat" && -n "$port" ]]; then
+    while :; do
+      read -rp "Install [1=flatpak,2=portage]? (default $choice): " sel
+      sel="${sel:-$choice}"
+      case "$sel" in 1|2) choice="$sel"; break ;; c|C) log "Cancelled."; return 0 ;; esac
+    done
+  fi
+  local target
+  [[ "$choice" -eq 1 ]] && target="$flat" || target="$port"
+  read -rp ">> Install $target? [Y/n] " confirm
+  [[ "$confirm" =~ ^[Nn]$ ]] && return 0
+  if [[ "$choice" -eq 1 ]]; then
+    log "Installing Flatpak: $target"
+    flatpak install --system -y flathub "$target"
+  else
+    if [[ "$slow" -eq 1 ]]; then
+      run_emerge_background_slow "$target" "$verbose"
+    else
+      run_emerge_foreground "$target" "$verbose"
+    fi
+  fi
+}
+
+cmd_resume(){
+  local slow_override=0
+  [[ "${1:-}" == "--slow" ]] && slow_override=1
+  read_state || die "no saved install state"
+  if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then
+    echo "Background install running (PID $PID)."
+    read -rp "Stop background job and resume in foreground? [y/N] " ans
+    [[ ! "$ans" =~ ^[Yy]$ ]] && return 0
+    kill -INT "$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null
+    sleep 2
+    kill -KILL "$PID" 2>/dev/null || true
+  fi
+  [[ -z "${ATOM:-}" ]] && die "state corrupt"
+  if [[ "$slow_override" -eq 1 || "${SLOW:-0}" -eq 1 && "$slow_override" -eq 0 ]]; then
+    run_emerge_background_slow "$ATOM" "${VERBOSE:-0}"
+  else
+    run_emerge_foreground "$ATOM" "${VERBOSE:-0}"
+    clear_state
+  fi
+}
+
+cmd_status(){
+  echo "--- Boss Status ---"
+  if read_state; then
+    echo "Task: $ATOM (PID ${PID:-none})"
+    if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then echo "State: RUNNING"; else echo "State: STOPPED"; fi
+    echo "Log: ${LOG:-none}"
+  else
+    echo "No active tasks."
+  fi
+  echo "Load: $(awk '{print $1,$2,$3}' /proc/loadavg)"
+}
+
+# Robust cleanup that tolerates broken snapper metadata
+cmd_clean(){
+  [[ $EUID -eq 0 ]] || die "run as root"
+  command -v snapper >/dev/null 2>&1 || die "snapper not installed"
+  echo "Gathering snapshots..."
+  mapfile -t IDS < <(snapper --no-dbus -c root list | awk 'NR>2{print $1}' | sed '/^$/d')
+  # keep 0 and 1
+  local to_delete=()
+  for id in "${IDS[@]}"; do
+    [[ "$id" == "0" || "$id" == "1" ]] && continue
+    to_delete+=("$id")
+  done
+  if [[ ${#to_delete[@]} -eq 0 ]]; then log "Nothing to delete"; return 0; fi
+  echo "Will delete snapshots: ${to_delete[*]}"
+  read -rp "Confirm DELETE these snapshots? [y/N] " c
+  [[ ! "$c" =~ ^[Yy]$ ]] && { log "cancelled"; return 0; }
+  for id in "${to_delete[@]}"; do
+    log "Deleting #$id via snapper..."
+    if snapper --no-dbus -c root delete "$id" >/dev/null 2>&1; then
+      log "#$id deleted (snapper)"
+      continue
+    fi
+    # fallback: attempt direct btrfs removal (dangerous) if snapshot path exists
+    local snapdir="/.snapshots/$id/snapshot"
+    if [[ -d "$snapdir" ]]; then
+      log "snapper failed; trying btrfs subvolume delete $snapdir"
+      btrfs subvolume delete "$snapdir" >/dev/null 2>&1 && log "#$id btrfs-subvolume deleted" || log "failed to delete btrfs subvolume $snapdir"
+    else
+      log "snapshot dir $snapdir missing; removing snapper metadata if present"
+      local meta="/var/lib/snapper/configs/root/snapshots/$id"
+      [[ -e "$meta" ]] && rm -rf "$meta" && log "removed metadata $meta"
+    fi
+  done
+  log "cleanup finished"
+}
+
+cmd_rollback(){
+  [[ $EUID -eq 0 ]] || die "run as root"
+  command -v snapper >/dev/null 2>&1 || die "snapper not installed"
+  local target
+  target=$(snapper --no-dbus -c root list | awk '$3=="pre" {id=$1} END{print id}')
+  [[ -z "$target" ]] && die "no pre snapshot found"
+  snapper --no-dbus -c root status "$target" >/dev/null 2>&1 || true
+  snapper --no-dbus -c root rollback "$target" || die "rollback failed"
+  log "rollback scheduled; reboot to apply"
+}
+
+cmd_help(){
+  cat <<EOF
+boss - usage
+  boss install <name> [--prefer flatpak|portage] [--slow] [-v]
+  boss resume [--slow]
+  boss status
+  boss clean   (delete snapshots except 0/1; robust fallback)
+  boss rollback (restore latest pre snapshot; root only)
+EOF
+}
+
+case "${1:-help}" in
+  install) shift; cmd_install "$@" ;;
+  resume) shift; cmd_resume "$@" ;;
+  status) cmd_status ;;
+  clean) cmd_clean ;;
+  rollback) cmd_rollback ;;
+  help|--help|-h) cmd_help ;;
+  *) cmd_help; exit 2 ;;
+esac
